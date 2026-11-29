@@ -11,9 +11,7 @@ its own folder and makes every SDK call there. `XessContext` is the C# side.
 - Direct3D 12: supported on any GPU with Shader Model 6.4.
 - Direct3D 11: on Intel Arc, through XeSS's own Direct3D 11 runtime. On other GPUs, the plugin runs XeSS on a
   Direct3D 12 device next to Unity's and copies the textures across, which costs some time each frame.
-- Vulkan: supported. The plugin adds XeSS's extensions and features when Unity creates its Vulkan instance and
-  device, so it has to load before the device exists. Its import settings mark it to load on startup, which players do
-  before they create the device. Leave that setting on.
+- Vulkan: supported.
 - OpenGL, Linux and macOS: XeSS doesn't support them.
 
 ## Use
