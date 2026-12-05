@@ -1,13 +1,9 @@
 #include <algorithm>
-#include <climits>
 #include <cstdint>
 #include <cstring>
-#include <deque>
-#include <mutex>
 #include <string>
-#include <vector>
 
-#include "Backend.h"
+#include "Context.h"
 
 #include "IUnityGraphics.h"
 #include "IUnityInterface.h"
@@ -15,19 +11,8 @@
 
 namespace
 {
-    // A result that has not been produced yet. It is outside the range of xess_result_t.
-    constexpr int32_t NotRun = INT32_MAX;
-
     // Execute requests that pile up past this, because their events never ran, are dropped oldest first.
     constexpr size_t MaxQueuedExecutes = 4;
-
-    enum class Stage : int32_t
-    {
-        Pending = 0,
-        Created = 1,
-        Initialized = 2,
-        Failed = -1,
-    };
 
     enum Event
     {
@@ -37,45 +22,6 @@ namespace
         DumpEvent = 3,
         DestroyEvent = 4,
         ExecuteEvent = 5,
-    };
-
-    // Shared with C# as XessNative.Status, field for field.
-    struct Status
-    {
-        Stage stage = Stage::Pending;
-        int32_t createResult = NotRun;
-        int32_t buildResult = NotRun;
-        int32_t pipelineResult = NotRun;
-        int32_t initResult = NotRun;
-        int32_t driverResult = NotRun;
-        int32_t profilingResult = NotRun;
-        int32_t dumpResult = NotRun;
-        int32_t executeResult = NotRun;
-        int32_t executeCount = 0;
-        int32_t xefxMajor = 0;
-        int32_t xefxMinor = 0;
-        int32_t xefxPatch = 0;
-    };
-
-    struct ProfilingRecord
-    {
-        std::string name;
-        double seconds;
-    };
-
-    // The main thread sets the requests and reads the status under the mutex. Only the render thread uses the handle.
-    struct Context
-    {
-        std::mutex mutex;
-        Status status;
-        InitRequest init{};
-        std::deque<ExecuteRequest> executes;
-        std::string dumpPath;
-        xess_dump_parameters_t dump{};
-        std::vector<ProfilingRecord> profiling;
-
-        xess_context_handle_t handle = nullptr;
-        bool profilingEnabled = false;
     };
 
     IUnityInterfaces* interfaces;
@@ -143,168 +89,25 @@ namespace
         }
     }
 
-    void Fail(Context& context, int32_t Status::*field, int32_t result)
-    {
-        std::lock_guard lock(context.mutex);
-        context.status.*field = result;
-        context.status.stage = Stage::Failed;
-    }
-
     void Create(Context& context)
     {
         Backend* api = GetBackend();
-        if (api == nullptr)
+        if (api != nullptr)
         {
-            bool unsupported = renderer != kUnityGfxRendererD3D12 && renderer != kUnityGfxRendererVulkan
-                && renderer != kUnityGfxRendererD3D11;
-            if (!unsupported)
-                Log(kUnityLogTypeError, "cannot load the XeSS runtime or set up its device");
-            Fail(context, &Status::createResult,
-                unsupported ? XESS_RESULT_ERROR_UNSUPPORTED : XESS_RESULT_ERROR_CANT_LOAD_LIBRARY);
+            CreateContext(context, *api, logLevel, OnXessLog);
             return;
         }
 
-        xess_result_t result = api->Create(&context.handle);
-        if (result != XESS_RESULT_SUCCESS)
+        bool unsupported = renderer != kUnityGfxRendererD3D12 && renderer != kUnityGfxRendererVulkan
+            && renderer != kUnityGfxRendererD3D11;
+        if (unsupported)
         {
-            context.handle = nullptr;
-            Fail(context, &Status::createResult, result);
+            FailContext(context, &Status::createResult, XESS_RESULT_ERROR_UNSUPPORTED);
             return;
         }
 
-        const XessLibrary* xess = api->xess;
-        xess->SetLoggingCallback(context.handle, logLevel, OnXessLog);
-        xess_result_t driver = xess->IsOptimalDriver(context.handle);
-        xess_version_t xefx{};
-        xess->GetIntelXeFXVersion(context.handle, &xefx);
-
-        uint32_t flags;
-        {
-            std::lock_guard lock(context.mutex);
-            flags = context.init.flags;
-        }
-        xess_result_t build = api->BuildPipelines(context.handle, flags);
-
-        std::lock_guard lock(context.mutex);
-        context.status.createResult = result;
-        context.status.driverResult = driver;
-        context.status.buildResult = build;
-        if (!api->HasPipelineBuild())
-            context.status.pipelineResult = XESS_RESULT_SUCCESS;
-        context.status.xefxMajor = xefx.major;
-        context.status.xefxMinor = xefx.minor;
-        context.status.xefxPatch = xefx.patch;
-        context.status.stage = build < XESS_RESULT_SUCCESS ? Stage::Failed : Stage::Created;
-    }
-
-    void Init(Context& context)
-    {
-        InitRequest init;
-        {
-            std::lock_guard lock(context.mutex);
-            init = context.init;
-        }
-
-        xess_result_t result = backend->Init(context.handle, init);
-        if (result != XESS_RESULT_SUCCESS)
-        {
-            Fail(context, &Status::initResult, result);
-            return;
-        }
-
-        const XessLibrary* xess = backend->xess;
-        xess->SetVelocityScale(context.handle, init.velocityScaleX, init.velocityScaleY);
-        context.profilingEnabled = (init.flags & XESS_DEBUG_ENABLE_PROFILING) != 0;
-        int32_t profiling = NotRun;
-        if (context.profilingEnabled)
-        {
-            xess_profiling_data_t* data = nullptr;
-            profiling = xess->GetProfilingData(context.handle, &data);
-            context.profilingEnabled = profiling == XESS_RESULT_SUCCESS;
-        }
-
-        std::lock_guard lock(context.mutex);
-        context.status.initResult = result;
-        context.status.profilingResult = profiling;
-        context.status.stage = Stage::Initialized;
-    }
-
-    void Poll(Context& context)
-    {
-        const XessLibrary* xess = backend->xess;
-
-        // After init the SDK answers the pipeline query with a wrong call order error, so the last answer stands.
-        bool building;
-        {
-            std::lock_guard lock(context.mutex);
-            building = context.status.stage == Stage::Created && backend->HasPipelineBuild();
-        }
-        int32_t pipeline = building ? xess->GetPipelineBuildStatus(context.handle) : NotRun;
-
-        // Draining the profiling data every poll keeps the SDK's buffers from growing. Only the newest frame is kept.
-        std::vector<ProfilingRecord> records;
-        bool haveRecords = false;
-        if (context.profilingEnabled)
-        {
-            xess_profiling_data_t* data = nullptr;
-            if (xess->GetProfilingData(context.handle, &data) == XESS_RESULT_SUCCESS && data != nullptr
-                && data->frame_count > 0)
-            {
-                const xess_profiled_frame_data_t& frame = data->frames[data->frame_count - 1];
-                for (uint64_t i = 0; i < frame.gpu_duration_record_count; i++)
-                    records.push_back({frame.gpu_duration_names[i], frame.gpu_duration_values[i]});
-                haveRecords = true;
-            }
-        }
-
-        std::lock_guard lock(context.mutex);
-        if (building)
-            context.status.pipelineResult = pipeline;
-        if (haveRecords)
-            context.profiling = std::move(records);
-    }
-
-    void Dump(Context& context)
-    {
-        xess_dump_parameters_t dump;
-        std::string path;
-        {
-            std::lock_guard lock(context.mutex);
-            dump = context.dump;
-            path = context.dumpPath;
-        }
-        dump.path = path.c_str();
-
-        xess_result_t result = backend->xess->StartDump(context.handle, &dump);
-        std::lock_guard lock(context.mutex);
-        context.status.dumpResult = result;
-    }
-
-    void Execute(Context& context)
-    {
-        ExecuteRequest request;
-        {
-            std::lock_guard lock(context.mutex);
-            if (context.executes.empty() || context.status.stage != Stage::Initialized)
-                return;
-            request = context.executes.front();
-            context.executes.pop_front();
-        }
-
-        xess_result_t result = backend->Execute(context.handle, request);
-        std::lock_guard lock(context.mutex);
-        context.status.executeResult = result;
-        context.status.executeCount++;
-    }
-
-    void Destroy(Context* context)
-    {
-        if (context->handle != nullptr)
-        {
-            backend->ForgetTextures();
-            backend->xess->DestroyContext(context->handle);
-        }
-        delete context;
+        Log(kUnityLogTypeError, "cannot load the XeSS runtime or set up its device");
+        FailContext(context, &Status::createResult, XESS_RESULT_ERROR_CANT_LOAD_LIBRARY);
     }
 
     void UNITY_INTERFACE_API OnRenderEvent(int event, void* data)
@@ -312,7 +115,7 @@ namespace
         auto* context = static_cast<Context*>(data);
         if (event == DestroyEvent)
         {
-            Destroy(context);
+            DestroyContext(context, backend.get());
             return;
         }
         if (event == CreateEvent)
@@ -328,16 +131,16 @@ namespace
         switch (event)
         {
         case InitEvent:
-            Init(*context);
+            InitContext(*context, *backend);
             break;
         case PollEvent:
-            Poll(*context);
+            PollContext(*context, *backend);
             break;
         case DumpEvent:
-            Dump(*context);
+            DumpContext(*context, *backend);
             break;
         case ExecuteEvent:
-            Execute(*context);
+            ExecuteContext(*context, *backend);
             break;
         default:
             break;
