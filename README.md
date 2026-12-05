@@ -36,9 +36,6 @@ Calls are queued to the render thread and return at once. `context.Status` shows
 The textures in `XessExecuteParams` are native texture pointers. The velocity scale converts the motion vectors into
 pixels that point from the current position to the previous one.
 
-Disposing a context that was never initialized initializes it first, because the SDK ends the process if it destroys a
-context whose pipeline build failed. If that init fails, the plugin leaks the SDK's context and logs a warning.
-
 To check a machine, call `XessDiagnostics.Run()` and read the report from the log or `XessDiagnostics.LastReport`.
 
 ## Debugging
@@ -61,8 +58,7 @@ Native~/build.ps1
 
 `fetch-sdk.ps1` downloads the SDK release, puts its headers in `Native~/xess` and its runtime DLLs in
 `Plugins/x86_64`. `build.ps1` copies `Retooled.XeSS.Native.dll` into `Plugins/x86_64`. Close the Unity editor first if it has
-loaded the plugin, because it keeps the DLL open. `build.ps1 -Test` also runs the harness in `Native~/test`, which
-creates and destroys contexts on a Direct3D 12 device without Unity.
+loaded the plugin, because it keeps the DLL open.
 
 On GitHub, the Native plug-in workflow builds `Retooled.XeSS.Native.dll` and commits it whenever the plugin's source changes.
 Publishing a release packs the package with Intel's DLLs, signs it and adds it to the KSP1Retooled registry.
